@@ -1,16 +1,17 @@
 #!/usr/bin/env python3
-"""Reproducible smoke run for the three scenarios the brief asks for.
+"""Reproducible smoke run for the scenarios the brief asks for.
 
 Run it against a live stack (docker compose up) or against local processes:
 
     python scripts/verify_stack.py \
         --gateway 127.0.0.1:5020 \
         --gateway-status 127.0.0.1:8081 \
-        --meter-control 127.0.0.1:8082
+        --meter-control 127.0.0.1:8082 \
+        --web 127.0.0.1:8080
 
 It drives the public interfaces only (the Modbus port, the gateway's status
-endpoint and the meter's control endpoint), so it works the same way against a
-compressed stack.
+endpoint, the meter's control endpoint and the web UI's JSON API), so it works
+the same way against a compressed stack.
 
 Scenarios
   1. same transaction id, two connections, meter answers the later one first
@@ -18,6 +19,14 @@ Scenarios
      and the answer that arrives late is dropped
   3. meter disconnects while a read is in flight, new reads fail fast, and
      reads work again after the meter returns
+  4. handover sample: two segment reads share one round, the next sample
+     advances the round, and the newest reading is published
+  5. the meter fixes each segment's round at request time; interleaved reads
+     can straddle a round (what a cross-round sample is made of)
+  6. overlapping samples: the stalled older round finishes late and must not
+     replace the newer published reading
+  7. meter drops mid-sample: the sample fails with a reason and the published
+     reading is preserved
 """
 
 from __future__ import annotations
@@ -27,12 +36,13 @@ import json
 import socket
 import struct
 import sys
+import threading
 import time
 import urllib.request
 
 sys.path.insert(0, ".")
 
-from common import modbus  # noqa: E402
+from common import modbus, registers  # noqa: E402
 
 
 class Failure(Exception):
@@ -109,6 +119,7 @@ class Stack:
         self.gw_host, self.gw_port = _split(args.gateway)
         self.status = _base_url(args.gateway_status)
         self.meter = _base_url(args.meter_control)
+        self.web = _base_url(args.web)
 
     def stats(self) -> dict:
         return http("GET", f"{self.status}/stats")
@@ -122,6 +133,12 @@ class Stack:
 
     def offline(self, value: bool) -> None:
         self.control(f"offline?value={1 if value else 0}")
+
+    def sample(self) -> dict:
+        return http("POST", f"{self.web}/api/sample")
+
+    def sample_state(self) -> dict:
+        return http("GET", f"{self.web}/api/sample/state")
 
 
 def _split(value: str) -> tuple[str, int]:
@@ -222,11 +239,157 @@ def scenario_disconnect(stack: Stack) -> str:
             f"with 0x0A; after recovery read returned {regs} (connects={connects})")
 
 
+def read_registers(stack: Stack, txid: int, address: int, quantity: int) -> list[int]:
+    sock = open_read(stack.gw_host, stack.gw_port, txid, address, quantity)
+    try:
+        frame = recv_frame(sock, 6.0)
+        if frame.transaction_id != txid:
+            raise Failure(f"transaction id {frame.transaction_id:#06x} != {txid:#06x}")
+        if frame.is_exception:
+            raise Failure(f"unexpected exception 0x{frame.pdu[1]:02X}")
+        return list(modbus.decode_read_holding_response(frame).registers)
+    finally:
+        sock.close()
+
+
+def expect_sample_ok(attempt: dict) -> dict:
+    if not attempt.get("ok"):
+        raise Failure(f"sample failed: {attempt.get('reason')}")
+    reading = attempt["reading"]
+    if reading["instant"] != registers.instant_flow_value(reading["round"]):
+        raise Failure("instant flow does not match the round's expected value")
+    if reading["total"] != registers.total_value(reading["round"]):
+        raise Failure("cumulative total does not match the round's expected value")
+    return reading
+
+
+def settle_sampling(stack: Stack) -> None:
+    """Finish any half-read segment pair so the next sample starts clean.
+
+    A patrol reader may have read only one segment, leaving a half-finished
+    round behind; the next sample would straddle the round boundary.  The
+    meter's state endpoint says which segment is pending, so read exactly the
+    other one to complete the pair.
+    """
+    state = http("GET", f"{stack.meter}/state")
+    touched = set(state.get("sampling", {}).get("touched") or [])
+    if touched == {"instant"}:
+        read_registers(stack, 0x70F2, registers.TOTAL_ADDRESS,
+                       registers.TOTAL_QUANTITY)
+    elif touched == {"total"}:
+        read_registers(stack, 0x70F1, registers.INSTANT_ADDRESS,
+                       registers.INSTANT_QUANTITY)
+
+
+def scenario_sample_publish(stack: Stack) -> str:
+    stack.reset()
+    settle_sampling(stack)
+    first = expect_sample_ok(stack.sample()["attempt"])
+    second_attempt = stack.sample()["attempt"]
+    second = expect_sample_ok(second_attempt)
+    if second["round"] != first["round"] + 1:
+        raise Failure(f"rounds {first['round']} -> {second['round']}, expected +1")
+    if not second_attempt.get("published"):
+        raise Failure("the newer sample was not published")
+    state = stack.sample_state()
+    if state["published"]["round"] != second["round"]:
+        raise Failure("published reading does not match the newest sample")
+    return (f"round {first['round']} -> {second['round']}; published "
+            f"instant={second['instant']} m3/h total={second['total']} m3 "
+            f"(connection #{second['connection_seq']})")
+
+
+def scenario_cross_round_segments(stack: Stack) -> str:
+    stack.reset()
+    # instant (round R) -> total (round R, pair completes) -> total (round R+1).
+    instant = read_registers(stack, 0x7101, registers.INSTANT_ADDRESS,
+                             registers.INSTANT_QUANTITY)
+    total = read_registers(stack, 0x7102, registers.TOTAL_ADDRESS,
+                           registers.TOTAL_QUANTITY)
+    total_next = read_registers(stack, 0x7103, registers.TOTAL_ADDRESS,
+                                registers.TOTAL_QUANTITY)
+    rounds = (instant[-1], total[-1], total_next[-1])
+    if not (rounds[0] == rounds[1] and rounds[2] == rounds[1] + 1):
+        raise Failure(f"unexpected segment rounds {rounds}")
+    if instant[0] != registers.instant_flow_value(rounds[0]):
+        raise Failure("instant value does not match its round")
+    return (f"segment reads fixed at rounds {rounds[0]}/{rounds[1]}, next read "
+            f"round {rounds[2]}; a sample mixing rounds {rounds[0]} and "
+            f"{rounds[2]} would be rejected as cross-round")
+
+
+def scenario_late_old_round(stack: Stack) -> str:
+    stack.reset()
+    settle_sampling(stack)
+    # Sample A's two replies are held at the meter; sample B (newer round)
+    # completes first.  A's late completion must not replace B's reading.
+    stack.control("stall?count=2&ms=1500")
+    outcome_a: dict = {}
+
+    def run_a() -> None:
+        outcome_a.update(stack.sample())
+
+    thread = threading.Thread(target=run_a)
+    thread.start()
+    time.sleep(0.4)  # A's reads are scheduled (and stalled) at the meter
+    outcome_b = stack.sample()
+    thread.join(15)
+    attempt_a = outcome_a.get("attempt", {})
+    attempt_b = outcome_b.get("attempt", {})
+    if not (attempt_a.get("ok") and attempt_b.get("ok")):
+        raise Failure(f"overlapping samples failed: "
+                      f"A={attempt_a.get('reason')} B={attempt_b.get('reason')}")
+    round_a = attempt_a["reading"]["round"]
+    round_b = attempt_b["reading"]["round"]
+    if round_b != round_a + 1:
+        raise Failure(f"expected rounds to advance, got A={round_a} B={round_b}")
+    if not attempt_b.get("published"):
+        raise Failure("the newer sample B was not published")
+    if attempt_a.get("published"):
+        raise Failure("the late old round A replaced the published reading")
+    published = stack.sample_state()["published"]
+    if published["round"] != round_b:
+        raise Failure(f"published round {published['round']} != {round_b}")
+    return (f"A (round {round_a}) finished late and was not published; "
+            f"B (round {round_b}) stays published")
+
+
+def scenario_sample_disconnect(stack: Stack) -> str:
+    stack.reset()
+    before = stack.sample_state()["published"]
+    stack.control("stall?count=2&ms=4000")
+    outcome: dict = {}
+
+    def run() -> None:
+        outcome.update(stack.sample())
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    time.sleep(0.5)  # both sample reads are in flight and stalled
+    stack.offline(True)
+    thread.join(15)
+    attempt = outcome.get("attempt", {})
+    if attempt.get("ok"):
+        raise Failure("sample unexpectedly succeeded while the meter was away")
+    reason = attempt.get("reason", "")
+    if "连接" not in reason and "0x0B" not in reason:
+        raise Failure(f"failure reason does not mention the link: {reason}")
+    after = stack.sample_state()["published"]
+    if after != before:
+        raise Failure("published reading changed although the sample failed")
+    stack.offline(False)
+    stack.reset()
+    kept = "none yet" if after is None else f"round {after['round']}"
+    return (f"sample failed with '{reason}'; published reading preserved "
+            f"({kept})")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--gateway", default="127.0.0.1:5020")
     parser.add_argument("--gateway-status", default="127.0.0.1:8081")
     parser.add_argument("--meter-control", default="127.0.0.1:8082")
+    parser.add_argument("--web", default="127.0.0.1:8080")
     args = parser.parse_args()
     stack = Stack(args)
 
@@ -234,6 +397,13 @@ def main() -> int:
         ("same transaction id, reordered answers", scenario_same_txid),
         ("timeout, retry, late answer dropped", scenario_timeout_retry),
         ("meter disconnect, fail fast, recover", scenario_disconnect),
+        ("handover sample: same round, publish, advance", scenario_sample_publish),
+        ("meter fixes segment rounds; straddling is visible",
+         scenario_cross_round_segments),
+        ("overlapping samples: late old round not published",
+         scenario_late_old_round),
+        ("meter drops mid-sample: reason given, reading kept",
+         scenario_sample_disconnect),
     ]
     failures = 0
     for title, run in scenarios:

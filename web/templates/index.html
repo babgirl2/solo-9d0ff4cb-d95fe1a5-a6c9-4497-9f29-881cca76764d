@@ -47,6 +47,29 @@
     </div>
   </section>
 
+  <section class="card wide">
+    <h2>交班取样（瞬时流量 + 累计量）</h2>
+    <p class="hint">
+      点击取样：经网关<b>分两笔 FC03</b> 读取固定地址段（瞬时流量 @300、累计量 @302），
+      仪表收到请求即取定该段读数与采样轮次。两笔都成功、读到<b>同一轮</b>、且从发出第一笔到两笔应答收齐
+      仪表连接一直有效，才算取样成功。取样可重叠，超时 / 断线 / 跨轮会说明原因并保留已发布读数。
+    </p>
+    <div class="row">
+      <button id="sample-now" class="primary">取样</button>
+      <span id="sample-status" class="hint"></span>
+    </div>
+    <div class="sample-grid">
+      <article class="card result" id="sample-attempt-card">
+        <h2>本次取样</h2>
+        <div class="body" id="sample-attempt"><p class="muted">尚未取样</p></div>
+      </article>
+      <article class="card result" id="sample-published-card">
+        <h2>最近发布的完整读数</h2>
+        <div class="body" id="sample-published"><p class="muted">尚未发布</p></div>
+      </article>
+    </div>
+  </section>
+
   <section class="card">
     <h2>仪表行为控制（模拟器）</h2>
     <div class="control-grid">

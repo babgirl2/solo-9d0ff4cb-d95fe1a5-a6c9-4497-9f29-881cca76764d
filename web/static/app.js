@@ -73,6 +73,71 @@ async function readBoth() {
   }
 }
 
+function renderAttempt(attempt) {
+  const body = $("sample-attempt");
+  if (!attempt) {
+    body.innerHTML = `<p class="muted">尚未取样</p>`;
+    return;
+  }
+  if (attempt.ok) {
+    const r = attempt.reading;
+    const publishNote = attempt.published
+      ? `<span class="ok-text">已发布</span>`
+      : `<span class="warn-text">未发布</span>（${attempt.note || "旧数据"}）`;
+    body.innerHTML = `
+      <div class="value">${r.instant} m³/h · ${r.total} m³</div>
+      <div class="meta">第 <b>${r.round}</b> 轮 · 连接 #${r.connection_seq} ·
+        ${attempt.elapsed_ms} ms · ${publishNote}</div>`;
+  } else {
+    body.innerHTML = `
+      <div class="value error">取样失败</div>
+      <div class="meta">${attempt.reason || ""}${attempt.elapsed_ms != null ?
+        " · " + attempt.elapsed_ms + " ms" : ""}</div>`;
+  }
+}
+
+function renderPublished(published) {
+  const body = $("sample-published");
+  if (!published) {
+    body.innerHTML = `<p class="muted">尚未发布</p>`;
+    return;
+  }
+  body.innerHTML = `
+    <div class="value">${published.instant} m³/h · ${published.total} m³</div>
+    <div class="meta">第 <b>${published.round}</b> 轮 · 连接 #${published.connection_seq} ·
+      ${published.sampled_at || ""}</div>`;
+}
+
+async function refreshSampleState() {
+  try {
+    const state = await fetch("/api/sample/state").then((r) => r.json());
+    renderAttempt(state.attempt);
+    renderPublished(state.published);
+  } catch (err) {
+    /* leave the previous rendering in place */
+  }
+}
+
+async function sampleNow() {
+  const button = $("sample-now");
+  button.disabled = true;
+  $("sample-attempt").innerHTML = `<div class="value pending">取样中…</div>`;
+  try {
+    const result = await fetch("/api/sample", {method: "POST"}).then((r) => r.json());
+    renderAttempt(result.attempt);
+    renderPublished(result.published);
+    $("sample-status").textContent = result.attempt && result.attempt.ok
+      ? `取样成功：第 ${result.attempt.reading.round} 轮`
+      : `取样失败：${(result.attempt && result.attempt.reason) || "未知原因"}`;
+  } catch (err) {
+    renderAttempt({ok: false, reason: String(err)});
+    $("sample-status").textContent = `取样请求失败：${err}`;
+  } finally {
+    button.disabled = false;
+    refreshStats();
+  }
+}
+
 async function meterAction(action, value, button) {
   const previous = button.textContent;
   button.disabled = true;
@@ -149,6 +214,10 @@ async function refreshStats() {
     const meter = await fetch("/api/meter/state").then((r) => r.json());
     if (meter.ok === false) throw new Error(meter.error || "meter unavailable");
     const settings = meter.settings || {};
+    const sampling = meter.sampling || {};
+    const touched = (sampling.touched || [])
+      .map((name) => name === "instant" ? "瞬时" : "累计")
+      .join("+") || "无";
     const txids = (meter.received || [])
       .slice(-6)
       .map((entry) => `0x${Number(entry.txid).toString(16).padStart(4, "0").toUpperCase()}`)
@@ -161,6 +230,8 @@ async function refreshStats() {
       ["剩余卡住", settings.stall_next],
       ["累计接受连接", meter.connections_accepted],
       ["拒绝的额外连接", meter.connections_rejected],
+      ["采样轮次", sampling.round != null
+        ? `第 ${sampling.round} 轮（已读 ${touched}）` : "—"],
       ["instrument txids", txids || "—"],
     ]);
     if (settings.mode) $("mode-label").textContent = settings.mode;
@@ -170,6 +241,7 @@ async function refreshStats() {
 }
 
 $("read-both").addEventListener("click", readBoth);
+$("sample-now").addEventListener("click", sampleNow);
 $("same-txid").addEventListener("change", (event) => {
   $("b-txid").disabled = event.target.checked;
   if (event.target.checked) $("b-txid").value = $("a-txid").value;
@@ -184,4 +256,5 @@ document.querySelectorAll("button[data-action]").forEach((button) => {
 });
 
 refreshStats();
-setInterval(refreshStats, 2000);
+refreshSampleState();
+setInterval(() => { refreshStats(); refreshSampleState(); }, 2000);

@@ -8,6 +8,13 @@ It deliberately enforces the constraints of the real hardware:
 * it can be taken offline (connection dropped, new connections refused) and
   brought back.
 
+On top of that it models the shift-handover sampling (see
+:mod:`common.registers`): two fixed segments (instantaneous flow, cumulative
+total) each carry a sampling round.  The values and the round of a segment are
+fixed the moment its read request is processed -- the reply may still be
+delayed.  Once both segments have been read the meter updates one round of
+readings.  The round restarts on every new connection.
+
 The HTTP control surface lives in :mod:`simulator.__main__`; everything here is
 plain asyncio so the tests can drive it directly.
 """
@@ -20,7 +27,7 @@ import logging
 import struct
 from dataclasses import dataclass, field
 
-from common import modbus
+from common import modbus, registers
 
 log = logging.getLogger(__name__)
 
@@ -51,6 +58,10 @@ class _Connection:
     inflight: set[asyncio.Task] = field(default_factory=set)
     worker: asyncio.Task | None = None
     open: bool = True
+    # Sampling state is scoped to the connection: the round restarts when the
+    # gateway reconnects, which is exactly what "连接内的采样轮次" means.
+    sample_round: int = 1
+    sample_touched: set[str] = field(default_factory=set)
 
 
 class MeterSimulator:
@@ -119,9 +130,10 @@ class MeterSimulator:
             log.info("meter back online, accepting connections")
 
     def state(self) -> dict:
+        conn = self._conn
         return {
             "connected": self.connected,
-            "client": self._conn.peer if self._conn else None,
+            "client": conn.peer if conn else None,
             "connections_accepted": self.connections_accepted,
             "connections_rejected": self.connections_rejected,
             "settings": {
@@ -131,6 +143,14 @@ class MeterSimulator:
                 "stall_next": self.settings.stall_next,
                 "stall_ms": self.settings.stall_ms,
                 "order_stagger_ms": self.settings.order_stagger_ms,
+            },
+            "sampling": {
+                "round": conn.sample_round if conn else None,
+                "touched": sorted(conn.sample_touched) if conn else [],
+                "segments": {
+                    "instant": [registers.INSTANT_ADDRESS, registers.INSTANT_QUANTITY],
+                    "total": [registers.TOTAL_ADDRESS, registers.TOTAL_QUANTITY],
+                },
             },
             "received": self.received[-20:],
             "sent": self.sent[-20:],
@@ -215,19 +235,22 @@ class MeterSimulator:
             delay += (batch_size - 1 - index) * settings.order_stagger_ms / 1000.0
         else:
             delay += index * 0.001
-        task = asyncio.create_task(self._respond_later(conn, frame, delay))
+        # The answer is built now, not after the delay: for the sample segments
+        # the meter fixes the readings and the sampling round the moment the
+        # request is processed, even though the reply may still be delayed.
+        response = self._build_response(conn, frame)
+        task = asyncio.create_task(self._respond_later(conn, frame, response, delay))
         conn.inflight.add(task)
         task.add_done_callback(conn.inflight.discard)
 
     async def _respond_later(self, conn: _Connection, frame: modbus.RawFrame,
-                             delay: float) -> None:
+                             response: bytes, delay: float) -> None:
         try:
             if delay > 0:
                 await asyncio.sleep(delay)
             if not conn.open or self.settings.offline:
                 log.info("meter: suppressed response (connection closed/offline)")
                 return
-            response = self._build_response(frame)
             conn.writer.write(response)
             await conn.writer.drain()
             self._record_sent(frame, response)
@@ -251,7 +274,7 @@ class MeterSimulator:
         })
         del self.sent[:-200]
 
-    def _build_response(self, frame: modbus.RawFrame) -> bytes:
+    def _build_response(self, conn: _Connection, frame: modbus.RawFrame) -> bytes:
         if frame.function_code != modbus.FC_READ_HOLDING_REGISTERS:
             return modbus.ExceptionResponse(
                 frame.transaction_id, frame.unit_id, frame.function_code,
@@ -268,10 +291,34 @@ class MeterSimulator:
                 frame.transaction_id, frame.unit_id, frame.function_code,
                 modbus.EXCEPTION_ILLEGAL_DATA_ADDRESS,
             ).encode()
-        values = tuple(register_value(addr) for addr in range(start, start + quantity))
+        segment = registers.SAMPLE_SEGMENTS.get(start)
+        if segment is not None and quantity == segment[1]:
+            values = self._sample_registers(conn, segment[0])
+        else:
+            values = tuple(register_value(addr)
+                           for addr in range(start, start + quantity))
         return modbus.ReadHoldingResponse(
             frame.transaction_id, frame.unit_id, values
         ).encode()
+
+    def _sample_registers(self, conn: _Connection, name: str) -> tuple[int, ...]:
+        """Fix the segment's readings and round for one sample-segment read.
+
+        Both segments carry the current round.  Once both segments of the pair
+        have been read, the meter updates one round of readings: the round
+        advances and the next reads see fresh values.
+        """
+        round_ = conn.sample_round
+        if name == "instant":
+            values = (registers.instant_flow_value(round_), round_)
+        else:
+            total = registers.total_value(round_)
+            values = ((total >> 16) & 0xFFFF, total & 0xFFFF, round_)
+        conn.sample_touched.add(name)
+        if conn.sample_touched.issuperset(registers.SEGMENT_NAMES):
+            conn.sample_touched.clear()
+            conn.sample_round = round_ % 0xFFFF + 1
+        return values
 
     async def _close_connection(self, conn: _Connection) -> None:
         if not conn.open:
